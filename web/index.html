@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Search the guides</title>
+  <style>
+    :root {
+      --paper: #e7efe8;
+      --ink: #14241c;
+      --quiet: #3d5649;
+      --pine: #1c6b45;
+      --line: #b7cbbf;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: "Avenir Next", "Segoe UI", sans-serif;
+      font-size: 1.05rem;
+      line-height: 1.5;
+    }
+    main {
+      max-width: 40rem;
+      margin: 0 auto;
+      padding: 3.2rem 1.25rem 5rem;
+    }
+    h1 {
+      margin: 0 0 0.35rem;
+      font-family: Palatino, "Palatino Linotype", "Iowan Old Style", Georgia, serif;
+      font-size: 2.7rem;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+    .lede {
+      margin: 0 0 1.8rem;
+      max-width: 36rem;
+      color: var(--quiet);
+    }
+    form { display: grid; gap: 1rem; }
+    label { display: grid; gap: 0.3rem; }
+    .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    input, select, button { font: inherit; color: inherit; }
+    input, select {
+      width: 100%;
+      padding: 0.45rem 0;
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--ink);
+      border-radius: 0;
+    }
+    button {
+      justify-self: start;
+      padding: 0.55rem 1.1rem;
+      background: var(--pine);
+      color: #f4faf6;
+      border: 0;
+      cursor: pointer;
+    }
+    button:disabled { cursor: wait; opacity: 0.7; }
+    :focus-visible { outline: 2px solid var(--pine); outline-offset: 3px; }
+    #status { min-height: 1.5rem; margin: 1.2rem 0 0; color: var(--quiet); }
+    article {
+      padding: 1.25rem 0;
+      border-top: 1px solid var(--line);
+    }
+    article h2 {
+      margin: 0;
+      font-family: Palatino, "Palatino Linotype", "Iowan Old Style", Georgia, serif;
+      font-size: 1.55rem;
+      font-weight: 600;
+    }
+    .where, .match { margin: 0.2rem 0 0; color: var(--quiet); }
+    .passage { margin: 0.8rem 0 0; white-space: pre-wrap; }
+    a { color: var(--pine); }
+    @media (max-width: 640px) {
+      h1 { font-size: 2.2rem; }
+      .filters { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Search the vector database</h1>
+      <form id="search-form">
+      <label>
+        Query
+        <input id="query" name="query" type="search" required autocomplete="off">
+      </label>
+      <div class="filters">
+        <label>
+          City
+          <select id="city" name="city">
+            <option value="">Any city</option>
+          </select>
+        </label>
+        <label>
+          Kind of place
+          <select id="kind" name="entity_type">
+            <option value="">Any kind</option>
+          </select>
+        </label>
+        <label>
+          Topic
+          <select id="topic" name="topic">
+            <option value="">Any topic</option>
+          </select>
+        </label>
+        <label>
+          Price
+          <select id="price" name="price_band">
+            <option value="">Any price</option>
+          </select>
+        </label>
+        <label>
+          Source
+          <select id="source" name="source">
+            <option value="">Any source</option>
+          </select>
+        </label>
+      </div>
+      <button id="submit" type="submit">Search</button>
+    </form>
+    <p id="status" role="status"></p>
+    <div id="results"></div>
+  </main>
+  <script>
+    const form = document.querySelector("#search-form");
+    const queryInput = document.querySelector("#query");
+    const citySelect = document.querySelector("#city");
+    const kindSelect = document.querySelector("#kind");
+    const topicSelect = document.querySelector("#topic");
+    const priceSelect = document.querySelector("#price");
+    const sourceSelect = document.querySelector("#source");
+    const submit = document.querySelector("#submit");
+    const status = document.querySelector("#status");
+    const results = document.querySelector("#results");
+
+    fetch("/api/options")
+      .then((response) => response.json())
+      .then((options) => {
+        for (const city of options.cities) {
+          citySelect.add(new Option(city, city));
+        }
+        for (const kind of options.entity_types) {
+          kindSelect.add(new Option(kind.label, kind.value));
+        }
+        for (const topic of options.topics) {
+          topicSelect.add(new Option(topic.label, topic.value));
+        }
+        for (const band of options.price_bands) {
+          priceSelect.add(new Option(band.label, band.value));
+        }
+        for (const source of options.sources) {
+          sourceSelect.add(new Option(source.label, source.value));
+        }
+      })
+      .catch(() => {
+        status.textContent = "The filter list did not load. Refresh the page.";
+      });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      submit.textContent = "Searching";
+      status.textContent = "";
+      results.replaceChildren();
+      try {
+        const response = await fetch("/api/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: queryInput.value,
+            city: citySelect.value,
+            entity_type: kindSelect.value,
+            topic: topicSelect.value,
+            price_band: priceSelect.value,
+            source: sourceSelect.value,
+          }),
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          status.textContent = payload.error || "The search did not finish.";
+          return;
+        }
+        if (!payload.hits.length) {
+          status.textContent = "No matching passages.";
+          return;
+        }
+        const count = payload.hits.length === 1
+          ? "1 passage"
+          : `${payload.hits.length} passages`;
+        status.textContent = payload.mode === "cards"
+          ? `City summaries. ${count}`
+          : count;
+        for (const hit of payload.hits) {
+          results.append(renderHit(hit));
+        }
+      } catch {
+        status.textContent = "The search did not finish. Is the server still running?";
+      } finally {
+        submit.disabled = false;
+        submit.textContent = "Search";
+      }
+    });
+
+    function renderHit(hit) {
+      const article = document.createElement("article");
+      const title = document.createElement("h2");
+      title.textContent = hit.name || hit.city || "Passage";
+      const where = document.createElement("p");
+      where.className = "where";
+      where.textContent = [hit.section, hit.topic, hit.price_band, hit.city, labelFor(hit.entity_type), sourceLabel(hit.source)]
+        .filter(Boolean)
+        .join(", ");
+      const match = document.createElement("p");
+      match.className = "match";
+      match.textContent = `Match ${Number(hit.score).toFixed(3)}`;
+      const passage = document.createElement("p");
+      passage.className = "passage";
+      passage.textContent = hit.text;
+      article.append(title, where, match, passage);
+      if (hit.source_url) {
+        const link = document.createElement("a");
+        link.href = hit.source_url;
+        link.textContent = hit.source === "unesco"
+          ? "Open the UNESCO page"
+          : hit.source === "tourism"
+            ? "Open the tourism board page"
+            : "Open the guide page";
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        article.append(link);
+      }
+      return article;
+    }
+
+    function labelFor(value) {
+      const option = [...kindSelect.options].find((item) => item.value === value);
+      return option ? option.textContent : value;
+    }
+
+    function sourceLabel(value) {
+      const option = [...sourceSelect.options].find((item) => item.value === value);
+      return option ? option.textContent : value;
+    }
+  </script>
+</body>
+</html>

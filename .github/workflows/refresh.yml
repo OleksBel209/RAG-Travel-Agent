@@ -1,0 +1,47 @@
+# Refreshes the Pinecone travel database every week by running ingest.py on GitHub's servers.
+# Needs two repository secrets (Settings > Secrets and variables > Actions):
+# PINECONE_API_KEY and TAVILY_API_KEY.
+name: Refresh travel database
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays 06:17 UTC (GitHub advises avoiding the top of the hour)
+  workflow_dispatch:       # adds a "Run workflow" button in the Actions tab
+
+env:
+  # OFF SWITCH: weekly runs after this date are skipped. Move the date to turn the
+  # refresh back on. The "Run workflow" button still works after this date.
+  REFRESH_UNTIL: "2026-12-18"
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    outputs:
+      on: ${{ steps.check.outputs.on }}
+    steps:
+      - id: check
+        run: |
+          today=$(date -u +%F)
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || [[ ! "$today" > "$REFRESH_UNTIL" ]]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Weekly refresh is switched off (it ran until $REFRESH_UNTIL)."
+            echo "on=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  ingest:
+    needs: switch
+    if: needs.switch.outputs.on == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python ingest.py
+        env:
+          PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}

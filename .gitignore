@@ -1,0 +1,13 @@
+.venv
+.env
+__pycache__/
+*.pyc
+data/*.bz2
+data/*.part
+data/*.stamp
+data/wikivoyage-cache.json
+data/tourism-cache.json
+# Chat history. Each chat is one local file.
+chats/
+# Text collected from travel websites by ingest.py. It belongs to those sites, so it is not published.
+data/chunks.json

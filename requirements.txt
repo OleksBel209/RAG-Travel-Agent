@@ -1,0 +1,8 @@
+beautifulsoup4==4.15.0
+mwparserfromhell==0.7.2
+openai==3.32.0
+pinecone==10.0.0
+pydantic==2.14.1
+pypdf==7.3.0
+python-dotenv==1.2.4
+requests==2.34.2
