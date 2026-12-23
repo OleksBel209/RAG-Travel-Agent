@@ -2,7 +2,7 @@
 
 A chat in the terminal that plans a trip to one city or several. It reads travel guides stored in Pinecone, asks
 Groq to write the plan from them, checks the plan against Google and the weather, and changes it when something
-goes wrong (a storm, a closed museum, new dates).
+goes wrong (a storm, a closed museum, new dates). The chat is a LangGraph graph, and LangChain makes the Groq calls.
 
 Built by Ella Schneyer, Lance Entrekin, and OleksBel209 as the final project for Cornell's CS 4701.
 
@@ -48,7 +48,8 @@ Run `python -m planner.orchestrate` and type normally.
   proposal. Nothing is saved until you say yes. One message can change several cities, such as "one more day in Chicago
   and one less in New York". If one city gets longer, the cities after it move along. You can also go back to an
   earlier version.
-- **A question** about the weather, opening hours, or how long it takes to get somewhere, for one city or several.
+- **A question** about the weather, opening hours, or how long it takes to get somewhere, for one city or several. Groq
+  picks which live lookups to run and answers from what they return.
 - **An earlier plan**, such as "open my Madrid trip". Groq looks through your past chats, at the latest plan of each
   one first, and carries on in the chat it finds.
 
@@ -64,19 +65,33 @@ computer.
 
 ## How the code fits together
 
+Every message goes through this graph once. While a changed plan waits for a yes, the graph is paused at `wait`, and
+the next message picks it up from there.
+
+```mermaid
+graph LR
+    message([message]) --> read
+    read --> new_trip & revise --> check --> close --> record
+    read --> question & recall & approve & reject --> record
+    read -- anything else --> record
+    record --> done([reply])
+    record -- a change needs a yes --> wait -- next message --> read
+```
+
 | File | What it does |
 |---|---|
-| `planner/orchestrate.py` | the chat. Run it with `python -m planner.orchestrate` |
+| `planner/orchestrate.py` | the chat as a LangGraph graph, one function per step. Run it with `python -m planner.orchestrate` |
 | `planner/chats.py` | saves each chat to its own file, and finds an earlier plan |
 | `planner/parse.py` | Groq reads a request into its cities, dates, budget, and preferences, and reads chat messages |
 | `core/contract.py` | the shared types, including `Trip`, one city's plan |
 | `planner/consensus.py` | merges people who travel together, and checks that the cities' dates line up |
 | `planner/retrieve.py`, `core/destinations.py` | pick the city and search its guides, with an equal share per preference |
 | `planner/answer.py` | writes the plan, and checks that it covers every preference |
-| `planner/agents.py` | `verify` (map and weather), `budget` (hotels), `disrupt` (changes), questions, and the paragraph under the plan |
+| `planner/agents.py` | `verify` (map and weather), `budget` (hotels), `disrupt` (changes), and the paragraph under the plan |
+| `planner/tools.py` | answers questions: weather, opening hours, and travel time as LangChain tools that Groq can call |
 | `planner/travel.py` | travel times between stops and between cities |
 | `planner/live.py` | the live lookups: Open-Meteo, Google Places, Google Routes, Tavily, LiteAPI |
-| `planner/groq.py` | the one place that calls Groq |
+| `planner/groq.py` | the one place that connects to Groq, through LangChain |
 | `ingest.py` and `sources/` | build the database. `core/` also holds the city list and the Pinecone index |
 
 `python tests.py` runs offline checks with fake APIs and should print `all checks passed`.

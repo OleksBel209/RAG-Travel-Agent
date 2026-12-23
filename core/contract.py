@@ -187,17 +187,17 @@ class MessageKind(BaseModel):
 
 
 class Change(BaseModel):
-    """What a message changes in one city, or asks about it."""
+    """What a message changes in one city."""
 
     model_config = ConfigDict(extra="forbid")
 
-    change_type: Literal["weather", "closure", "delay", "dates", "travel", "other"] | None = Field(
+    change_type: Literal["weather", "closure", "delay", "dates", "other"] | None = Field(
         default=None,
-        description="What kind of change, or what a question asks about: weather, travel time, or closure for opening hours. Null for other kinds.",
+        description="What kind of change it is. Null for other kinds.",
     )
     city: str | None = Field(
         default=None,
-        description="The city a question or a change is about. Null when the message does not say.",
+        description="The city the change is about. Null when the message does not say.",
     )
     what: str = Field(
         default="",
@@ -205,7 +205,7 @@ class Change(BaseModel):
     )
     dates: list[str] = Field(
         default_factory=list,
-        description="Days the change affects or the question asks about, YYYY-MM-DD.",
+        description="Days the change affects, YYYY-MM-DD.",
     )
     stops: list[str] = Field(
         default_factory=list,
@@ -246,11 +246,11 @@ class Change(BaseModel):
 
 
 class Message(Change, MessageKind):
-    """One chat message. The change fields are set only for kind "change" and "question", and are about the first city."""
+    """One chat message. The change fields are set only for kind "change", and are about the first city."""
 
     more: list[Change] = Field(
         default_factory=list,
-        description="The same for every other city the message changes or asks about. Empty when it is about one city.",
+        description="The same for every other city the message changes. Empty when it is about one city.",
     )
     version: int | None = Field(
         default=None,
@@ -292,7 +292,7 @@ class Trip(BaseModel):
     around: list[str] = Field(default_factory=list)
     event: str = ""
     change: Message | None = None
-    # The conversation so far, for disrupt. Never saved.
-    context: str = Field(default="", exclude=True)
-    # What the live checks found, for the closing paragraph. Never saved.
-    checks: list[str] = Field(default_factory=list, exclude=True)
+    # The conversation so far, for disrupt. Not written to the chat's file.
+    context: str = ""
+    # What the live checks found, for the closing paragraph. Not written to the chat's file.
+    checks: list[str] = Field(default_factory=list)

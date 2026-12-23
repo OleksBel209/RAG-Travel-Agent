@@ -129,7 +129,7 @@ request
 - Only for a new_trip that builds on the current trip, such as "add New York after it" or "same dates, but Miami": the whole new request as one sentence that makes sense on its own. The reader of it cannot see the current trip, so name every city that stays with its dates, and the preferences. For a trip of Dallas 2026-12-10 to 2026-12-12 about art, "add Denver after it for 2 days" is "Dallas from 2026-12-10 to 2026-12-12, then Denver from 2026-12-13 to 2026-12-14, art". Dropping a city names only the ones that stay.
 - Null when the message already says everything.
 
-The fields below are for change and question. For every other kind, leave them empty or null.
+The fields below are for change. For every other kind, leave them empty or null. The program works out what a question needs by itself.
 
 change_type
 - weather: rain, a storm, heat, cold, or snow.
@@ -137,28 +137,26 @@ change_type
 - delay: a flight, a train, or anything else that costs time.
 - dates: the trip moves, gets shorter, or gets longer.
 - other: any other change, such as "keep Day 3 as it was" or "more food stops".
-- For a question: weather for a weather question, closure for an opening-hours question, travel for a travel-time question.
 
 what
-- The change or the question in a few words, such as "storm", "Prado closed", "flight delayed 6 hours", "must leave 2 days early", or "weather on Dec 17".
+- The change in a few words, such as "storm", "Prado closed", "flight delayed 6 hours", or "must leave 2 days early".
 
 dates
-- The days the change affects or the question asks about, as YYYY-MM-DD. Read weekdays, "tomorrow", and "Day 2" against today's date and the trip dates.
+- The days the change affects, as YYYY-MM-DD. Read weekdays, "tomorrow", and "Day 2" against today's date and the trip dates.
 - An empty list when the message gives no day.
 
 stops
-- The stops the change or question names, spelled as in the current plan, or as written when they are not in it.
-- For a travel-time question: exactly two, where it starts and where it ends.
+- The stops the change names, spelled as in the current plan, or as written when they are not in it.
 - An empty list when it names none.
 
 city
-- The city the change or question is about, such as "Madrid". In a trip with several cities, work it out from the stops and the days when the message does not name it.
+- The city the change is about, such as "Madrid". In a trip with several cities, work it out from the stops and the days when the message does not name it.
 - When it is about several cities, the first of them. The others go in more.
 - Null when the message names no city and there is no trip, or when you cannot tell.
 
 more
-- Only when the change or question is about more than one city: one entry for each further city, with its own city, change_type, what, dates, stops, and new dates or length. An empty list otherwise.
-- Something that fits every city and names no city, day, or place, such as "more food stops" or "what's the weather like?", is about every city of the trip.
+- Only when the change is about more than one city: one entry for each further city, with its own city, change_type, what, dates, stops, and new dates or length. An empty list otherwise.
+- Something that fits every city and names no city, day, or place, such as "more food stops", is about every city of the trip.
 - One entry per city. When one city changes in two ways, put both in its what.
 - A move of the whole trip, such as "everything two days later", is a change to the first city only. The program moves the later cities.
 

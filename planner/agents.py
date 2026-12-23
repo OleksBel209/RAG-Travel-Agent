@@ -1,7 +1,7 @@
 """Agent steps the chat calls on one city's plan.
 
-verify, budget, and disrupt take a Trip and return a Trip. answer_question and
-closing return what the traveler reads.
+verify, budget, and disrupt take a Trip and return a Trip. closing returns what
+the traveler reads.
 """
 
 from calendar import monthrange
@@ -13,7 +13,7 @@ from planner.answer import EXTRA, MAX_PASSAGES, passage_count, passages_text, pl
 from planner.groq import say, structured
 from planner.live import PAST_YEARS, forecast, past_weather, stays, weekly_hours
 from planner.retrieve import balanced
-from planner.travel import LOOKUP_ERRORS, around, between, find_on_map
+from planner.travel import LOOKUP_ERRORS, around, find_on_map
 
 # Open-Meteo forecasts today plus 15 days and refuses any request that reaches past that.
 FORECAST_DAYS = 16
@@ -82,14 +82,6 @@ Changed:
 - Moved the Prado to Day 2 because of the storm on Dec 17.
 """
 
-ANSWER_PROMPT = """You answer a traveler's question about the weather, a place's opening hours, or how long it takes to get somewhere. Reply with the answer only, in one to three short sentences, or up to two per city when it is about several. For travel times, give every way in the facts, in the same order.
-
-Use only the facts given. Never state weather, hours, times, or anything else about a place that is not in the facts.
-If the facts say some days have no forecast yet, say so, and give what past years were like.
-If a check failed or found nothing, say so plainly.
-If there are no facts, say what is missing, such as which city or which days, and ask for it.
-"""
-
 CLOSING_PROMPT = """You write the short paragraph a traveler reads right below their trip plan. Reply with the paragraph only: two to five plain, friendly sentences.
 
 Use only the plan, what changed, and the findings. Never state a fact that is not in them.
@@ -119,7 +111,7 @@ def verify(trip: Trip) -> Trip:
         times = [f"- The stops and travel times could not be checked on Google Maps: {error}"]
     days = _trip_days(trip.parsed.hard)
     if days:
-        checks.extend(_weather(trip.destination, *days))
+        checks.extend(weather_lines(trip.destination, *days))
     return trip.model_copy(update={"around": times, "checks": [*trip.checks, *checks]})
 
 
@@ -173,37 +165,6 @@ def disrupt(trip: Trip) -> Trip:
     revised, missing = write_covered(write, wishes, trip.destination, chunks)
     return trip.model_copy(
         update={"parsed": parsed, "itinerary": revised.itinerary, "stops": revised.stops, "checks": not_covered(missing)}
-    )
-
-
-def answer_question(text: str, question: Message, trips: list[Trip]) -> str:
-    """Answer a question about weather, opening hours, or travel time from looked-up facts.
-
-    It can be about several cities. One that names no city is about every city
-    of the trip. A city of the trip uses the trip's dates or month when the
-    question gives no day.
-    """
-    about = question.per_city()
-    if not question.city and question.change_type != "travel" and len(trips) > 1:
-        about = [question.model_copy(update={"city": trip.destination}) for trip in trips]
-    cities, facts = [], []
-    for part in about:
-        named = find_city(part.city) or (find_city(part.stops[0]) if part.change_type == "travel" and part.stops else None)
-        city = named["name"] if named else part.city or (trips[0].destination if trips else "")
-        trip = next((trip for trip in trips if trip.destination == city), None)
-        cities.append(city)
-        if find_city(city):
-            facts.extend(f"{city}: {fact}" for fact in _facts(city, part, trip.parsed.hard if trip else Constraints()))
-    if question.change_type == "travel":
-        facts.extend(line for one in trips for line in (*one.arrive, *one.around))
-    fact_lines = "\n".join(f"- {fact}" for fact in facts) or "(none)"
-    return say(
-        ANSWER_PROMPT,
-        f"Today: {date.today().isoformat()}\n"
-        f"City: {', '.join(filter(None, cities)) or 'none named, and there is no current trip'}\n"
-        f"Question: {text}\n"
-        f"Read as: {question.model_dump_json(exclude_defaults=True)}\n\n"
-        f"Facts:\n{fact_lines}",
     )
 
 
@@ -261,31 +222,17 @@ def _about(chunk, stops: list[str]) -> bool:
 
 
 def _facts(city: str, change: Message, hard: Constraints) -> list[str]:
-    """Live facts for a change or a question: weather for the days, hours for the named stops, and travel time."""
+    """Live facts for a change: weather for the days, and hours for the closed stops."""
     facts = []
     if change.dates and change.change_type != "dates":
         days = (date.fromisoformat(change.dates[0]), date.fromisoformat(change.dates[-1]))
     else:
         days = _trip_days(hard) if change.change_type in ("weather", "dates") else None
     if days:
-        facts.extend(_weather(city, *days))
+        facts.extend(weather_lines(city, *days))
     if change.change_type == "closure" and change.stops:
-        facts.extend(_hours(change.stops, city))
-    if change.change_type == "travel" and len(change.stops) == 2:
-        facts.extend(_way(change.stops, city, hard))
+        facts.extend(hours_lines(change.stops, city))
     return facts
-
-
-def _way(ends: list[str], city: str, hard: Constraints) -> list[str]:
-    """How to get between two cities, or between two places in one city."""
-    first, second = (find_city(end) for end in ends)
-    if first and second:
-        return between(first["name"], second["name"], None)
-    try:
-        found = find_on_map(ends, city)
-        return around([(end, 1, found[end]) for end in ends if found[end]], city, hard)
-    except LOOKUP_ERRORS as error:
-        return [f"The travel time check failed: {error}"]
 
 
 def _trip_days(hard: Constraints) -> tuple[date, date] | None:
@@ -299,7 +246,7 @@ def _trip_days(hard: Constraints) -> tuple[date, date] | None:
     return max(today, date(year, hard.month, 1)), date(year, hard.month, monthrange(year, hard.month)[1])
 
 
-def _weather(city: str, first: date, last: date) -> list[str]:
+def weather_lines(city: str, first: date, last: date) -> list[str]:
     """The forecast for the days it reaches, and what the same days were like in past years for the rest."""
     home = find_city(city)
     edge = date.today() + timedelta(days=FORECAST_DAYS - 1)
@@ -346,7 +293,8 @@ def _sky(code: int) -> str:
     return f"weather code {code}"
 
 
-def _hours(stops: list[str], city: str) -> list[str]:
+def hours_lines(stops: list[str], city: str) -> list[str]:
+    """Google's weekly opening hours, one line per place."""
     try:
         found = find_on_map(stops, city)
         return [

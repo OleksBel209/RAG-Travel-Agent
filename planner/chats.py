@@ -41,7 +41,7 @@ def record(file: Path, text: str, kind: str, said: str, trips: list[Trip] | None
     """Add one exchange to a chat."""
     entry = {"you": text, "kind": kind, "planner": said}
     if trips:
-        entry["trips"] = [trip.model_dump(mode="json") for trip in trips]
+        entry["trips"] = [trip.model_dump(mode="json", exclude={"context", "checks"}) for trip in trips]
     file.parent.mkdir(parents=True, exist_ok=True)
     with file.open("a", encoding="utf-8") as chat:
         chat.write(json.dumps(entry, ensure_ascii=False) + "\n")

@@ -12,11 +12,16 @@ from unittest.mock import patch
 
 import httpx
 import requests
+from groq import BadRequestError
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+from langgraph.errors import GraphRecursionError
 
 from core.contract import Change, Constraints, Message, ParsedRequest, Part, Plan, Request, Stop, Trip
 from core.places import find_city
 from core.schema import Chunk
-from planner import agents, answer, chats, consensus, groq, live, orchestrate, retrieve, travel
+from planner import agents, answer, chats, consensus, groq, live, orchestrate, retrieve, tools, travel
 from planner.answer import day_labels, passage_count, plan_days
 from planner.live import DailyForecast, HotelStay, PastDay, RouteTime, Suggestion
 
@@ -201,13 +206,13 @@ def check_weather():
         return [PastDay(date="2025-12-25", high_c=10, low_c=2, rain_mm=0), PastDay(date="2024-12-25", high_c=14, low_c=4, rain_mm=5)]
 
     with swap(agents, date=on(2026, 12, 9), forecast=forecast, past_weather=past_weather):
-        lines = agents._weather("Madrid", date(2026, 12, 20), date(2026, 12, 28))
+        lines = agents.weather_lines("Madrid", date(2026, 12, 20), date(2026, 12, 28))
         assert asked == {"forecast": ("2026-12-20", "2026-12-24"), "past": ("2026-12-25", "2026-12-28")}
         assert lines[0].startswith("Forecast 2026-12-20")
         assert "no forecast yet for Dec 25 to Dec 28" in lines[1] and "highs averaged 12 °C (10 to 14)" in lines[1]
         assert "rained on 50% of days" in lines[1]
         asked.clear()
-        agents._weather("Madrid", date(2027, 3, 1), date(2027, 3, 3))
+        agents.weather_lines("Madrid", date(2027, 3, 1), date(2027, 3, 3))
         assert list(asked) == ["past"]
         # Only a month: that month, the next time it comes around.
         assert agents._trip_days(Constraints(month=3)) == (date(2027, 3, 1), date(2027, 3, 31))
@@ -334,17 +339,16 @@ def check_between():
 def check_verify():
     """verify never changes the plan. A failed check becomes a finding."""
     place = Suggestion(id="1", text="Museo del Prado")
-    with swap(agents, find_on_map=lambda names, city: {"Prado": place}, around=lambda *_: ["times"], _weather=lambda *_: ["sunny"]):
+    with swap(agents, find_on_map=lambda names, city: {"Prado": place}, around=lambda *_: ["times"], weather_lines=lambda *_: ["sunny"]):
         checked = agents.verify(trip())
     assert checked.itinerary == trip().itinerary and checked.around == ["times"] and checked.checks == ["sunny"]
-    assert "checks" not in checked.model_dump() and "context" not in checked.model_dump()  # never saved
-    with swap(agents, find_on_map=lambda names, city: {"Prado": None}, around=lambda *_: [], _weather=lambda *_: []):
+    with swap(agents, find_on_map=lambda names, city: {"Prado": None}, around=lambda *_: [], weather_lines=lambda *_: []):
         assert agents.verify(trip()).checks == ["Google Maps has no match for Prado."]
 
     def down(names, city):
         raise requests.ConnectionError("offline")
 
-    with swap(agents, find_on_map=down, _weather=lambda *_: ["sunny"]):
+    with swap(agents, find_on_map=down, weather_lines=lambda *_: ["sunny"]):
         checked = agents.verify(trip())
         assert checked.checks == ["sunny"]
         assert "travel times could not be checked on Google Maps: offline" in orchestrate.show([checked])  # said under the plan itself
@@ -375,7 +379,7 @@ def check_disrupt():
     def change(text, **fields):
         return agents.disrupt(trip().model_copy(update={"event": text, "change": Message(kind="change", what=text, **fields)}))
 
-    fakes = dict(write_covered=covered, structured=structured, balanced=balanced, _weather=lambda city, a, b: [f"weather {a} to {b}"])
+    fakes = dict(write_covered=covered, structured=structured, balanced=balanced, weather_lines=lambda city, a, b: [f"weather {a} to {b}"])
     with swap(agents, **fakes):
         moved = change("move", change_type="dates", new_start_date="2026-12-30", new_end_date="2027-01-02")
         assert (moved.parsed.hard.start_date, moved.parsed.hard.trip_days) == ("2026-12-30", 4)
@@ -393,37 +397,78 @@ def check_disrupt():
         assert seen["chunks"] == ["Retiro"] and "Opening hours for Museo del Prado: Monday: Closed." in seen["prompt"]
 
 
+class Script(FakeMessagesListChatModel):
+    """A chat model that replies from a list and remembers what it was sent."""
+
+    seen: list = []
+
+    def bind_tools(self, tools, **_):
+        return self
+
+    def _generate(self, messages, *args, **kwargs):
+        self.seen.append(messages)
+        result = super()._generate(messages, *args, **kwargs)
+        # Every reply is a new message, even when the list starts over.
+        result.generations[0].message = result.generations[0].message.model_copy(update={"id": None})
+        return result
+
+
+def check_tools():
+    """The lookups Groq can call. A failed lookup comes back as text, so Groq can say so."""
+    stays = [{"city": city, "first_day": first, "last_day": "2026-12-21"} for city, first in (("NYC", "2026-12-20"), ("Miami", "2026-12-22"), ("Paris", "2026-12-20"))]
+    with swap(tools, weather_lines=lambda city, a, b: [f"{a} to {b}"]):
+        nyc, miami, paris = tools.weather.invoke({"stays": stays}).split("\n")
+    assert nyc == "NYC: 2026-12-20 to 2026-12-21" and miami == "Miami: 2026-12-21 to 2026-12-22" and "not one of the cities" in paris
+    with swap(tools, hours_lines=lambda stops, city: [f"{stops[0]} in {city}: closed"]):
+        assert tools.opening_hours.invoke({"place": "Prado", "city": "Madrid"}) == "Prado in Madrid: closed"
+
+    travel_time = lambda **ends: tools.travel_time.invoke(ends)
+    with swap(tools, between=lambda a, b, day: [f"{a} to {b} on {day}"]):
+        assert travel_time(start="Chicago", end="NYC", day="2026-12-23") == "Chicago to New York City on 2026-12-23"
+    here = Suggestion(id="1", text="Museo del Prado")
+    asked = []
+    around = lambda found, city, hard: (asked.append((found, hard.start_date)), ["- Prado to Retiro: car 5 min"])[1]
+    with swap(tools, find_on_map=lambda names, city: dict.fromkeys(names, here), around=around):
+        assert travel_time(start="Prado", end="Retiro", city="Madrid", day="2026-12-23") == "- Prado to Retiro: car 5 min"
+        assert asked == [([("Prado", 1, here), ("Retiro", 1, here)], "2026-12-23")]
+    with swap(tools, find_on_map=lambda names, city: {"Prado": here, "Gone": None}):
+        assert travel_time(start="Prado", end="Gone", city="Madrid") == "Google Maps has no match for Gone."
+
+    def down(names, city):
+        raise requests.ConnectionError("offline")
+
+    with swap(tools, find_on_map=down):
+        assert "check failed: offline" in travel_time(start="Prado", end="Retiro", city="Madrid")
+
+
 def check_question():
-    seen = {}
-    say = lambda system, content: seen.update(prompt=content) or "It rains."
-    with swap(agents, say=say, _weather=lambda city, a, b: [f"{city} {a} to {b}"], between=lambda a, b, day: [f"{a} to {b}: flight"]):
-        weather = Message(kind="question", change_type="weather", what="weather")
-        assert agents.answer_question("weather?", weather, [trip()]) == "It rains."
-        assert "Madrid 2026-12-15 to 2026-12-17" in seen["prompt"]
-        # A named city with its own day, not the trip's.
-        agents.answer_question("Tallinn on Dec 20?", weather.model_copy(update={"city": "Tallinn", "dates": ["2026-12-20"]}), [trip()])
-        assert "Tallinn 2026-12-20 to 2026-12-20" in seen["prompt"] and "12-15" not in seen["prompt"]
-        # The second city of a trip uses that city's dates.
-        both = [trip(), trip("Miami", start_date="2026-12-18", end_date="2026-12-20")]
-        agents.answer_question("weather in Miami?", weather.model_copy(update={"city": "Miami"}), both)
-        assert "Miami 2026-12-18 to 2026-12-20" in seen["prompt"]
-        # No city named, or both named: both are looked up.
-        agents.answer_question("weather?", weather, both)
-        assert "Madrid: Madrid 2026-12-15" in seen["prompt"] and "Miami: Miami 2026-12-18" in seen["prompt"]
-        named = weather.model_copy(update={"city": "Madrid", "more": [Change(change_type="weather", city="Miami", dates=["2026-12-19"])]})
-        agents.answer_question("weather in Madrid, and in Miami on Dec 19?", named, both)
-        assert "Madrid: Madrid 2026-12-15" in seen["prompt"] and "Miami: Miami 2026-12-19 to 2026-12-19" in seen["prompt"]
-        agents.answer_question("weather?", weather, [])
-        assert "City: none named" in seen["prompt"] and "Facts:\n(none)" in seen["prompt"]
-        far = Message(kind="question", change_type="travel", city="Chicago", stops=["Chicago", "NYC"])
-        agents.answer_question("how long to New York?", far, [])
-        assert "Chicago to New York City: flight" in seen["prompt"]
-        agents.answer_question("how long to New York?", far.model_copy(update={"city": None}), [])
-        assert "Chicago to New York City: flight" in seen["prompt"]
+    """Groq picks the tool, the agent runs it, and the answer is written from what came back."""
+    call = {"name": "weather", "args": {"stays": [{"city": "Miami", "first_day": "2026-12-18", "last_day": "2026-12-20"}]}, "id": "1"}
+    script = Script(responses=[AIMessage("", tool_calls=[call]), AIMessage("Sunny in Miami.")])
+    both = [trip().model_copy(update={"around": ["- Prado to Retiro: car 5 min"]}), trip("Miami", start_date="2026-12-18", end_date="2026-12-20")]
+    with swap(tools, model=lambda: script, weather_lines=lambda city, a, b: ["sunny"]):
+        assert tools.answer_question("weather in Miami?", both, "You: hi") == "Sunny in Miami."
+    first, second = script.seen
+    for known in ("Madrid 2026-12-15 to 2026-12-17, then Miami 2026-12-18", "Prado to Retiro: car 5 min", "You: hi", "Question: weather in Miami?"):
+        assert known in first[-1].content
+    assert second[-1].content == "Miami: sunny"
+
+    # Arguments Groq gets wrong go back to it instead of ending the chat, and it cannot go round forever.
+    bad = {"name": "weather", "args": {"stays": [{"city": "Miami", "first_day": "soon", "last_day": "later"}]}, "id": "1"}
+    script = Script(responses=[AIMessage("", tool_calls=[bad]), AIMessage("Which days?")])
+    with swap(tools, model=lambda: script):
+        assert tools.answer_question("weather?", []) == "Which days?" and "first_day" in script.seen[1][-1].content
+    with swap(tools, model=lambda: Script(responses=[AIMessage("", tool_calls=[call])]), weather_lines=lambda *_: ["sunny"]):
+        try:
+            tools.answer_question("weather?", [])
+        except GraphRecursionError:
+            pass
+        else:
+            raise AssertionError("no limit on lookups")
 
 
 def check_chat():
-    """The whole chat, with fake Groq and lookups: plan, propose, approve, go back, refuse, and reopen an old chat."""
+    """The whole graph, with fake Groq and lookups: plan, propose, approve, go back, refuse, fail, and reopen an old chat."""
     contexts, replies, seen = [], [], {}
 
     def parse_message(text, context):
@@ -431,45 +476,63 @@ def check_chat():
         return replies.pop(0)
 
     def disrupt(one):
-        seen.update(context=one.context)
+        seen.update(context=one.context, checks=one.checks)
         return one.model_copy(update={"itinerary": "Madrid\n\nReina Sofia.\n\nChanged:\n- Moved the Prado."})
 
     fakes = dict(
-        parse_message=parse_message, disrupt=disrupt, verify=lambda one: one, budget=lambda one: one,
+        parse_message=parse_message, disrupt=disrupt, budget=lambda one: one,
+        verify=lambda one: one.model_copy(update={"checks": ["sunny"]}),
         between=lambda a, b, day: [f"{a} to {b} on {day}"], closing=lambda trips, event="": "Keep it?" if event else "All good.",
         plan=lambda text: ([], "No city fits.") if "nowhere" in text else ([trip()], ""),
+        answer_question=lambda text, trips, history: f"{len(trips)} trip, {history.count('You:')} earlier",
     )
-    with tempfile.TemporaryDirectory() as folder, swap(chats, FOLDER=Path(folder)), swap(orchestrate, **fakes):
+    names = iter(["one.jsonl", "two.jsonl"])
+    with (tempfile.TemporaryDirectory() as folder, swap(chats, FOLDER=Path(folder), new_file=lambda: Path(folder) / next(names)),
+          swap(orchestrate, GRAPH=orchestrate.build(), **fakes)):
 
-        def send(text, chat, **message):
+        def send(text, thread="first", **message):
             replies.append(Message(**message))
-            return orchestrate.respond(text, chat)
+            return orchestrate.respond(text, thread)
 
-        chat = orchestrate.Chat(file=Path(folder) / "one.jsonl")
-        chat, reply = send("hi", chat, kind="other", reply="Hello!")
-        assert reply == "Hello!" and contexts[-1].startswith("Current trip: none")
-        chat, reply = send("Madrid", chat, kind="new_trip")
-        assert reply == "Madrid\n\nDay 1 (Tue Dec 15). Prado.\n\nAll good."
+        def state(thread="first"):
+            return orchestrate.GRAPH.get_state({"configurable": {"thread_id": thread}})
+
+        assert send("hi", kind="other", reply="Hello!") == "Hello!" and contexts[-1].startswith("Current trip: none")
+        assert send("Madrid", kind="new_trip") == "Madrid\n\nDay 1 (Tue Dec 15). Prado.\n\nAll good."
+        assert not state().interrupts
         storm = dict(kind="change", change_type="weather", what="storm")
-        chat, reply = send("storm", chat, **storm)
+        reply = send("storm", **storm)
         assert "Asked for: Madrid: art" in contexts[-1]
-        assert "Moved the Prado" in reply and reply.endswith("Keep it?") and "Prado." in chat.trips[0].itinerary
-        # A second change builds on the waiting proposal, and both plans reach Groq.
-        chat, _ = send("keep Day 1", chat, **storm)
+        assert "Moved the Prado" in reply and reply.endswith("Keep it?")
+        # The graph is paused with the proposal, and the saved plan is untouched. The findings live on between messages.
+        assert state().interrupts and "Prado." in state().values["trips"][0].itinerary and seen["checks"] == ["sunny"]
+        # A question does not settle the proposal. A second change builds on it, and both plans reach Groq.
+        assert send("weather?", kind="question") == "1 trip, 3 earlier" and state().interrupts
+        send("keep Day 1", **storm)
         assert "Saved plan (before the waiting proposal):" in contexts[-1] and "(showed a proposal) Keep it?" in contexts[-1]
-        assert send("no", chat, kind="reject")[0].proposal == []
-        chat, _ = send("yes", chat, kind="approve", reply="Saved.")
-        assert chat.proposal == [] and chat.trips[0].itinerary == "Madrid\n\nReina Sofia."  # without the Changed list
+        send("no", kind="reject")
+        assert state().values["proposal"] == [] and not state().interrupts and "Prado." in state().values["trips"][0].itinerary
+        send("storm", **storm)
+
+        # Groq fails in the middle of a message: the proposal is still there for the next one.
+        with swap(orchestrate, parse_message=lambda text, context: 1 / 0):
+            try:
+                orchestrate.respond("yes", "first")
+            except ZeroDivisionError:
+                pass
+        assert send("yes", kind="approve", reply="Saved.") == "Saved."
+        assert state().values["proposal"] == [] and state().values["trips"][0].itinerary == "Madrid\n\nReina Sofia."  # without the Changed list
 
         # A request that cannot be planned leaves the current plan alone, on disk too.
-        refused, reply = send("nowhere", chat, kind="new_trip")
-        assert reply == "No city fits." and refused.trips == chat.trips
-        assert chats.decided(chat.file)[-1][1][0].itinerary == "Madrid\n\nReina Sofia."
+        one = Path(folder) / "one.jsonl"
+        assert send("nowhere", kind="new_trip") == "No city fits." and state().values["trips"][0].itinerary == "Madrid\n\nReina Sofia."
+        assert chats.decided(one)[-1][1][0].itinerary == "Madrid\n\nReina Sofia."
+        assert '"checks"' not in one.read_text(encoding="utf-8") and '"context"' not in one.read_text(encoding="utf-8")
 
-        send("go back", chat, kind="change", change_type="other", what="go back", version=1)
+        send("go back", kind="change", change_type="other", what="go back", version=1)
         assert '1. Madrid 2026-12-15 to 2026-12-17, from "Madrid, art"' in contexts[-1]
         assert "Earlier version 1" in seen["context"] and "Day 1 (Tue Dec 15). Prado." in seen["context"]
-        assert [entry["you"] for entry in chats.read(chat.file)][:3] == ["hi", "Madrid", "storm"]
+        assert [entry["you"] for entry in chats.read(one)][:3] == ["hi", "Madrid", "storm"]
 
         # A new chat finds the old one, latest plan first, and carries on in its file.
         asked = []
@@ -478,17 +541,16 @@ def check_chat():
             asked.append(content)
             return schema(plan=1, reply="Your Madrid trip.") if "15). Prado." in content else schema()
 
-        fresh = orchestrate.Chat(file=Path(folder) / "two.jsonl")
+        with swap(chats, structured=lambda *_: chats.Found()):
+            assert "None of your earlier chats" in send("open my Rome trip", "second", kind="recall")
+        assert not state("second").values.get("trips")
         with swap(chats, structured=structured):
-            opened, reply = send("open my Prado trip", fresh, kind="recall")
+            reply = send("open my Prado trip", "second", kind="recall")
         assert "Reina Sofia" in asked[0] and "15). Prado." not in asked[0] and len(asked) == 2
-        assert opened.file == chat.file and "Prado" in reply and reply.endswith("Your Madrid trip.")
+        assert state("second").values["file"] == one and "Prado" in reply and reply.endswith("Your Madrid trip.")
         # Every city of a long plan is described, not only the first one.
         long = [trip("Chicago", "x" * 5000), trip("Miami", "Miami\n\nBeach.")]
-        assert "then Miami 2026-12-15" in chats._about(chat.file, ("", long)) and "Beach." in chats._about(chat.file, ("", long))
-        with swap(chats, structured=lambda *_: chats.Found()):
-            kept, reply = send("open my Rome trip", fresh, kind="recall")
-        assert kept.trips == [] and "None of your earlier chats" in reply
+        assert "then Miami 2026-12-15" in chats._about(one, ("", long)) and "Beach." in chats._about(one, ("", long))
 
 
 def check_cities():
@@ -503,59 +565,75 @@ def check_cities():
         disrupt=lambda one: one.model_copy(update={"parsed": agents._moved(one.parsed, one.change)}),
     )
     with tempfile.TemporaryDirectory() as folder, swap(chats, FOLDER=Path(folder)), swap(orchestrate, **fakes):
-        trips, problem = orchestrate.plan("Chicago then Miami")
+        drafts, problem = orchestrate.plan("Chicago then Miami")
+        trips = orchestrate.connect(drafts, [0, 1])
         assert not problem and [one.leave_date for one in trips] == ["2026-12-23", None]
         assert orchestrate.show(trips) == "Chicago plan\n\nChicago to Miami on 2026-12-23\n\nMiami plan"
 
-        chat = orchestrate.Chat(trips=trips)
+        def revise(text, message, trips=trips):
+            return orchestrate.connect(*orchestrate.revise(orchestrate.Chat(file=Path(folder) / "x.jsonl", text=text, message=message, trips=trips)))
+
         longer = Message(kind="change", change_type="dates", city="Chicago", what="a day longer", new_end_date="2026-12-23")
-        revised = orchestrate.revise("a day longer in Chicago", longer, chat)
+        revised = revise("a day longer in Chicago", longer)
         assert [(one.parsed.hard.start_date, one.parsed.hard.end_date) for one in revised] == [("2026-12-20", "2026-12-23"), ("2026-12-24", "2026-12-26")]
         assert revised[0].leave_date == "2026-12-24" and revised[1].arrive == ["Chicago to Miami on 2026-12-24"]
         # Only the second city changes: the first one stays exactly as it was.
         food = Message(kind="change", change_type="other", city="Miami", what="more food")
-        assert orchestrate.revise("more food in Miami", food, chat)[0] == trips[0]
+        assert revise("more food in Miami", food)[0] == trips[0]
         # One message changes both cities. Miami moves with Chicago and gets shorter, or moves and gets more food.
         stays = lambda trips: [(one.parsed.hard.start_date, one.parsed.hard.end_date) for one in trips]
         shorter = Change(change_type="dates", city="Miami", what="a day less", new_start_date="2026-12-23", new_end_date="2026-12-24")
-        swapped = orchestrate.revise("one more day in Chicago, one less in Miami", longer.model_copy(update={"more": [shorter]}), chat)
+        swapped = revise("one more day in Chicago, one less in Miami", longer.model_copy(update={"more": [shorter]}))
         assert stays(swapped) == [("2026-12-20", "2026-12-23"), ("2026-12-24", "2026-12-25")]
         by_length = shorter.model_copy(update={"new_start_date": None, "new_end_date": None, "new_trip_days": 2})
-        assert stays(orchestrate.revise("x", longer.model_copy(update={"more": [by_length]}), chat)) == stays(swapped)
-        both = orchestrate.revise("x", longer.model_copy(update={"more": [Change(change_type="other", city="Miami", what="more food")]}), chat)
+        assert stays(revise("x", longer.model_copy(update={"more": [by_length]}))) == stays(swapped)
+        both = revise("x", longer.model_copy(update={"more": [Change(change_type="other", city="Miami", what="more food")]}))
         assert stays(both)[1] == ("2026-12-24", "2026-12-26") and both[1].change.what == "more food"
         assert both[0].change.what == "a day longer" and both[0].change.more == []  # each city only sees its own part
         # A first day the traveler gives is kept, and the gap it leaves is pointed out.
         later = shorter.model_copy(update={"new_start_date": "2026-12-28", "new_end_date": "2026-12-29"})
-        gap = orchestrate.revise("x", longer.model_copy(update={"more": [later]}), chat)
+        gap = revise("x", longer.model_copy(update={"more": [later]}))
         assert stays(gap)[1] == ("2026-12-28", "2026-12-29") and "gap" in gap[0].checks[-1]
         # The list can be in any order.
         backwards = Message(kind="change", **shorter.model_dump()).model_copy(update={"more": [Change(**longer.model_dump(include=set(Change.model_fields)))]})
-        assert stays(orchestrate.revise("x", backwards, chat)) == stays(swapped)
+        assert stays(revise("x", backwards)) == stays(swapped)
         # Three cities: the third stays put when the first two even out.
         third = trip("Denver", start_date="2026-12-26", end_date="2026-12-27")
-        three = orchestrate.revise("x", longer.model_copy(update={"more": [shorter]}), orchestrate.Chat(trips=[*trips, third]))
+        three = revise("x", longer.model_copy(update={"more": [shorter]}), [*trips, third])
         assert stays(three)[2] == ("2026-12-26", "2026-12-27")
         # Not clear which city: nothing changes, and Groq's question is the reply.
-        assert orchestrate.revise("more food", food.model_copy(update={"city": None}), chat) == []
+        assert revise("more food", food.model_copy(update={"city": None})) == []
 
 
-def check_groq_limit():
-    """A used-up limit reads as a plain sentence in the chat, not as Groq's raw error."""
+def check_groq():
+    """A used-up limit reads as a plain sentence, and any other Groq error is one the live lookups can carry on from."""
 
-    def refused(**_):
-        response = httpx.Response(429, request=httpx.Request("POST", "https://groq.test"))
-        raise groq.RateLimitError("tokens per day", response=response, body=None)
+    def failing(kind, status, text):
+        def invoke(_):
+            raise kind(text, response=httpx.Response(status, request=httpx.Request("POST", "https://groq.test")), body=None)
 
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=refused, parse=refused)))
-    with swap(groq, _client=lambda: (client, "model")):
-        for call in (lambda: groq.say("system", "hi"), lambda: groq.structured("system", "hi", Plan)):
-            try:
-                call()
-            except RuntimeError as error:
-                assert str(error).startswith("Groq's free limit is used up")
-            else:
-                raise AssertionError("the limit went unnoticed")
+        return lambda **_: SimpleNamespace(invoke=invoke, with_structured_output=lambda *_, **__: RunnableLambda(invoke))
+
+    for kind, status, text, said in (
+        (groq.RateLimitError, 429, "tokens per day", "Groq's free limit is used up"),
+        (BadRequestError, 400, "Failed to validate JSON", "Groq could not answer: Failed to validate JSON"),
+    ):
+        with swap(groq, model=failing(kind, status, text)):
+            for call in (lambda: groq.say("system", "hi"), lambda: groq.structured("system", "hi", Plan)):
+                try:
+                    call()
+                except travel.LOOKUP_ERRORS as error:
+                    assert str(error).startswith(said)
+                else:
+                    raise AssertionError("the error went unnoticed")
+    with swap(groq, model=lambda: Script(responses=[AIMessage(" Hello. ")])):
+        assert groq.say("system", "hi") == "Hello."
+
+    # A structured reply that ran out of room is asked for once more, with more of it.
+    works = SimpleNamespace(with_structured_output=lambda *_, **__: RunnableLambda(lambda _: Plan(itinerary="Madrid", stops=[])))
+    cut_off = failing(BadRequestError, 400, "empty")
+    with swap(groq, model=lambda **options: works if options == {"max_tokens": groq.MORE_ROOM} else cut_off()):
+        assert groq.structured("system", "hi", Plan).itinerary == "Madrid"
 
 
 def check_climate_retry():
