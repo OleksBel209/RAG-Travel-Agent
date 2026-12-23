@@ -1,22 +1,16 @@
-"""Chat with the trip planner in the terminal, as a LangGraph graph.
+"""Chat with the trip planner in the terminal.
 
-Every message goes through the graph once. read works out what the message is,
-and the graph sends it to the step it asks for. A new plan and a changed plan
-share the same live checks and closing paragraph. While a changed plan waits
-for a yes, the graph is paused in wait. LangGraph remembers the chat between
-messages, and record writes it to its own file in chats/.
+Each message is read, then sent to the step it asks for: plan a new trip,
+revise the current one, answer a question, save or drop a proposed revision,
+or open a plan from an earlier chat. Every start is a new chat with its own
+file in chats/, and the recent part of it is sent to Groq with each message.
 
     python -m planner.orchestrate
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
-
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
 
 from core.contract import Message, Trip
 from core.places import find_city
@@ -33,25 +27,18 @@ from planner.travel import between
 RECENT = 10
 
 
-@dataclass
+@dataclass(frozen=True)
 class Chat:
-    """The graph's state: one conversation. LangGraph keeps it between messages."""
+    """One conversation: its file, the current plan with one trip per city, and a revision waiting for a yes."""
 
-    file: Path
-    text: str = ""
-    # The current plan, one trip per city, and a revision waiting for a yes.
+    file: Path = field(default_factory=chats.new_file)
     trips: list[Trip] = field(default_factory=list)
     proposal: list[Trip] = field(default_factory=list)
-    # The rest is about the message being answered. read clears it.
-    message: Message | None = None
-    draft: list[Trip] = field(default_factory=list)
-    fresh: list[int] = field(default_factory=list)
-    shown: list[Trip] = field(default_factory=list)
-    said: str = ""
 
 
 def main() -> None:
     """Read messages until Ctrl+C or end of input, and print each reply."""
+    chat = Chat()
     while True:
         try:
             text = " ".join(input("\nYou: ").split())
@@ -61,126 +48,55 @@ def main() -> None:
         if not text:
             continue
         try:
-            reply = respond(text)
+            chat, reply = respond(text, chat)
         except Exception as error:  # keep the chat open and say what failed
             reply = f"That did not work: {error}"
         # An empty reply would leave the traveler hanging.
         print(f"\nPlanner: {reply or 'Sorry, I could not come up with a reply. Please say it another way.'}", flush=True)
 
 
-def respond(text: str, thread: str = "chat") -> str:
-    """Run one message through the graph and return the reply. thread names the conversation LangGraph continues."""
-    config = {"configurable": {"thread_id": thread}}
-    before = GRAPH.get_state(config)
-    if before.interrupts:
-        step = Command(resume=text)
-    else:
-        step = {"text": text} if before.values else {"text": text, "file": chats.new_file()}
-    after = GRAPH.invoke(step, config)
-    plans = show(after["shown"]) if after["message"].kind in ("new_trip", "change", "recall") else ""
-    return "\n\n".join(part for part in (plans, after["said"]) if part)
+def respond(text: str, chat: Chat) -> tuple[Chat, str]:
+    """Send one message to the step it asks for. Returns the chat as it is now, and the reply.
+
+    A revision is saved only on a yes. A request that cannot be planned leaves
+    the current plan alone. Every exchange is added to the chat's file.
+    """
+    message = parse_message(text, _context(chat))
+    chat, said, shown = _route(text, message, chat)
+    chats.record(chat.file, text, message.kind, said, shown)
+    plans = show(shown) if message.kind in ("new_trip", "change", "recall") else ""
+    return chat, "\n\n".join(part for part in (plans, said) if part)
 
 
-def read(chat: Chat) -> dict:
-    """Read the message: what kind it is and, for a change, what changed. Its reply stands unless a later step has a better one."""
-    message = parse_message(chat.text, _context(chat))
-    return {"message": message, "said": message.reply, "draft": [], "fresh": [], "shown": []}
-
-
-def next_step(chat: Chat) -> str:
-    """Where the message goes. A yes needs a proposal and a change needs a plan. Otherwise read's reply is the answer."""
-    kind = chat.message.kind
-    if kind in ("approve", "reject"):
-        return kind if chat.proposal else "record"
-    if kind == "change":
-        return "revise" if chat.trips else "record"
-    return kind if kind in ("new_trip", "question", "recall") else "record"
-
-
-def new_trip(chat: Chat) -> dict:
-    drafts, problem = plan(chat.message.request or chat.text)
-    return {"draft": drafts, "fresh": [*range(len(drafts))], "said": problem}
-
-
-def change(chat: Chat) -> dict:
-    drafts, fresh = revise(chat)
-    return {"draft": drafts, "fresh": fresh}
-
-
-def has_draft(chat: Chat) -> str:
-    return "check" if chat.draft else "record"
-
-
-def check(chat: Chat) -> dict:
-    return {"draft": connect(chat.draft, chat.fresh)}
-
-
-def close(chat: Chat) -> dict:
-    """Write the closing paragraph. A new plan replaces the current one. A changed plan waits for a yes."""
-    if chat.message.kind == "change":
-        return {"said": closing(chat.draft, event=chat.text), "shown": chat.draft, "proposal": chat.draft}
-    return {"said": closing(chat.draft), "shown": chat.draft, "trips": chat.draft, "proposal": []}
-
-
-def question(chat: Chat) -> dict:
-    return {"said": answer_question(chat.text, chat.proposal or chat.trips, _history(chat))}
-
-
-def recall(chat: Chat) -> dict:
-    """Open a plan from an earlier chat, and carry on in that chat's file."""
-    file, trips, said = chats.find(chat.text, chat.file)
-    if file is None:
-        return {"said": "None of your earlier chats has a plan like that."}
-    return {"file": file, "trips": trips, "proposal": [], "shown": trips, "said": said}
-
-
-def approve(chat: Chat) -> dict:
-    """Save the proposal. The "Changed:" list explains it and is not part of the plan."""
-    kept = [trip.model_copy(update={"itinerary": trip.itinerary.split("\nChanged:")[0].rstrip()}) for trip in chat.proposal]
-    return {"trips": kept, "proposal": [], "shown": kept}
-
-
-def reject(chat: Chat) -> dict:
-    return {"proposal": []}
-
-
-def record(chat: Chat) -> dict:
-    """Add the exchange to the chat's file."""
-    chats.record(chat.file, chat.text, chat.message.kind, chat.said, chat.shown)
-    return {}
-
-
-def is_waiting(chat: Chat) -> str:
-    return "wait" if chat.proposal else END
-
-
-def wait(chat: Chat) -> dict:
-    """Pause until the traveler answers the proposal. Any message will do: a yes, a no, or another change."""
-    return {"text": interrupt("Keep the changed plan?")}
-
-
-def build():
-    """The chat as a graph, with its state kept in memory."""
-    graph = StateGraph(Chat)
-    for name, step in (("read", read), ("new_trip", new_trip), ("revise", change), ("check", check), ("close", close),
-                       ("question", question), ("recall", recall), ("approve", approve), ("reject", reject),
-                       ("record", record), ("wait", wait)):
-        graph.add_node(name, step)
-    graph.add_edge(START, "read")
-    graph.add_conditional_edges("read", next_step, ["new_trip", "revise", "question", "recall", "approve", "reject", "record"])
-    for name in ("new_trip", "revise"):
-        graph.add_conditional_edges(name, has_draft, ["check", "record"])
-    graph.add_edge("check", "close")
-    for name in ("close", "question", "recall", "approve", "reject"):
-        graph.add_edge(name, "record")
-    graph.add_conditional_edges("record", is_waiting, ["wait", END])
-    graph.add_edge("wait", "read")
-    types = [(kind.__module__, kind.__name__) for kind in (Trip, Message)]
-    return graph.compile(checkpointer=InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=types)))
+def _route(text: str, message: Message, chat: Chat) -> tuple[Chat, str, list[Trip]]:
+    """Do what the message asks. Returns the chat, what the planner says, and the trips shown or saved."""
+    if message.kind == "new_trip":
+        trips, problem = plan(message.request or text)
+        if problem:
+            return chat, problem, []
+        return replace(chat, trips=trips, proposal=[]), closing(trips), trips
+    if message.kind == "question":
+        return chat, answer_question(text, chat.proposal or chat.trips, _history(chat)), []
+    if message.kind == "recall":
+        file, trips, said = chats.find(text, chat.file)
+        if file is None:
+            return chat, "None of your earlier chats has a plan like that.", []
+        return Chat(file=file, trips=trips), said, trips
+    if message.kind == "approve" and chat.proposal:
+        # The "Changed:" list explains the proposal. It is not part of the plan.
+        kept = [trip.model_copy(update={"itinerary": trip.itinerary.split("\nChanged:")[0].rstrip()}) for trip in chat.proposal]
+        return replace(chat, trips=kept, proposal=[]), message.reply, kept
+    if message.kind == "reject" and chat.proposal:
+        return replace(chat, proposal=[]), message.reply, []
+    if message.kind == "change" and chat.trips:
+        revised = revise(text, message, chat)
+        if revised:
+            return replace(chat, proposal=revised), closing(revised, event=text), revised
+    return chat, message.reply, []
 
 
 def plan(sentence: str) -> tuple[list[Trip], str]:
-    """Write a plan for every city a request names, not checked yet. The string says why there is none, and is empty otherwise."""
+    """Plan every city a request names, one itinerary each. The string says why there is no plan, and is empty otherwise."""
     planned, clash = legs(parse_request(sentence).parts)
     if clash:
         return [], clash
@@ -190,7 +106,7 @@ def plan(sentence: str) -> tuple[list[Trip], str]:
         if problem:
             return [], problem
         trips.append(trip)
-    return trips, ""
+    return _connect(trips, range(len(trips))), ""
 
 
 def _plan_city(sentence: str, leg: Leg, visited: tuple[str, ...]) -> tuple[Trip | None, str]:
@@ -217,7 +133,7 @@ def _plan_city(sentence: str, leg: Leg, visited: tuple[str, ...]) -> tuple[Trip 
     ), ""
 
 
-def connect(trips: list[Trip], fresh: list[int]) -> list[Trip]:
+def _connect(trips: list[Trip], fresh) -> list[Trip]:
     """Link the cities: when each is left, how to get to the next, and live checks for the plans in fresh."""
     linked = []
     for index, trip in enumerate(trips):
@@ -233,24 +149,24 @@ def connect(trips: list[Trip], fresh: list[int]) -> list[Trip]:
     return linked
 
 
-def revise(chat: Chat) -> tuple[list[Trip], list[int]]:
-    """The current plan with the message's changes worked in, and which cities changed. Empty when it is not clear which city is meant.
+def revise(text: str, message: Message, chat: Chat) -> list[Trip]:
+    """The current plan with the changes worked in, for one city or several. Empty when it is not clear which city is meant.
 
     When the end of one city moves, the cities after it move along, so the
     dates still line up.
     """
-    text, message, trips = chat.text, chat.message, chat.proposal or chat.trips
+    trips = chat.proposal or chat.trips
     versions = chats.decided(chat.file)
     earlier = versions[message.version - 1][1] if message.version and message.version <= len(versions) else []
     context = _history(chat)
     if earlier and (len(earlier) > 1 or [trip.destination for trip in earlier] != [trip.destination for trip in trips]):
         # Going back to a plan for other cities, or for several: it comes back as it was, with fresh prices and weather.
-        return [trip.model_copy(update={"event": text}) for trip in earlier], [*range(len(earlier))]
+        return _connect([trip.model_copy(update={"event": text}) for trip in earlier], range(len(earlier)))
     if earlier:
         context += f"\n\nEarlier version {message.version} (the traveler is going back to it):\n{earlier[0].itinerary}"
     changes = {_which(change, trips): change for change in message.per_city()}
     if None in changes:
-        return [], []
+        return []
     revised, fresh = [*trips], set()
     for index, trip in enumerate(trips):
         shift = _end_moved(trips[index - 1], revised[index - 1]) if index else timedelta(0)
@@ -266,7 +182,7 @@ def revise(chat: Chat) -> tuple[list[Trip], list[int]]:
     if problem:
         first = min(fresh)
         revised[first] = revised[first].model_copy(update={"checks": [*revised[first].checks, problem]})
-    return revised, sorted(fresh)
+    return _connect(revised, fresh)
 
 
 def _which(change: Message, trips: list[Trip]) -> int | None:
@@ -349,8 +265,6 @@ def _said(entry: dict) -> str:
     shown = {"new_trip": " (showed a new plan)", "change": " (showed a proposal)"}.get(entry["kind"], "") if entry.get("trips") else ""
     return f"You: {entry['you']}\nPlanner:{shown} {entry['planner']}".rstrip()
 
-
-GRAPH = build()
 
 if __name__ == "__main__":
     main()

@@ -292,7 +292,7 @@ class Trip(BaseModel):
     around: list[str] = Field(default_factory=list)
     event: str = ""
     change: Message | None = None
-    # The conversation so far, for disrupt. Not written to the chat's file.
-    context: str = ""
-    # What the live checks found, for the closing paragraph. Not written to the chat's file.
-    checks: list[str] = Field(default_factory=list)
+    # The conversation so far, for disrupt. Never saved.
+    context: str = Field(default="", exclude=True)
+    # What the live checks found, for the closing paragraph. Never saved.
+    checks: list[str] = Field(default_factory=list, exclude=True)

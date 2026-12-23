@@ -2,7 +2,8 @@
 
 A chat in the terminal that plans a trip to one city or several. It reads travel guides stored in Pinecone, asks
 Groq to write the plan from them, checks the plan against Google and the weather, and changes it when something
-goes wrong (a storm, a closed museum, new dates). The chat is a LangGraph graph, and LangChain makes the Groq calls.
+goes wrong (a storm, a closed museum, new dates). LangChain connects it to Groq and gives Groq
+the live lookups as tools.
 
 Built by Ella Schneyer, Lance Entrekin, and OleksBel209 as the final project for Cornell's CS 4701.
 
@@ -65,22 +66,9 @@ computer.
 
 ## How the code fits together
 
-Every message goes through this graph once. While a changed plan waits for a yes, the graph is paused at `wait`, and
-the next message picks it up from there.
-
-```mermaid
-graph LR
-    message([message]) --> read
-    read --> new_trip & revise --> check --> close --> record
-    read --> question & recall & approve & reject --> record
-    read -- anything else --> record
-    record --> done([reply])
-    record -- a change needs a yes --> wait -- next message --> read
-```
-
 | File | What it does |
 |---|---|
-| `planner/orchestrate.py` | the chat as a LangGraph graph, one function per step. Run it with `python -m planner.orchestrate` |
+| `planner/orchestrate.py` | the chat. Run it with `python -m planner.orchestrate` |
 | `planner/chats.py` | saves each chat to its own file, and finds an earlier plan |
 | `planner/parse.py` | Groq reads a request into its cities, dates, budget, and preferences, and reads chat messages |
 | `core/contract.py` | the shared types, including `Trip`, one city's plan |
